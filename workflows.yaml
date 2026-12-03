@@ -47,6 +47,25 @@ workflows:
       converter_processor_version: "v1.2.4"
       thumb_processor_version: "v1.3.1"
 
+  zarr:
+    label: "Zipped OME-Zarr"
+    extensions: [".zarr.zip"]
+    package_types: ["Unsupported"]
+    env_vars:
+      workflow_id: "ZARR_WORKFLOW_ID"
+      compute_node_id: "ZARR_COMPUTE_NODE_ID"
+      source_node_id: "ZARR_SOURCE_NODE_ID"
+      target_zarr_node_id: "ZARR_TARGET_ZARR_NODE_ID"
+      target_thumb_node_id: "ZARR_TARGET_THUMB_NODE_ID"
+      converter_processor_node_id: "ZARR_PROCESSOR_NODE_ID"
+      thumb_processor_node_id: "ZARR_THUMB_PROCESSOR_NODE_ID"
+      converter_processor_version: "ZARR_PROCESSOR_VERSION"
+      thumb_processor_version: "ZARR_THUMB_PROCESSOR_VERSION"
+    expected_assets: ["ome-zarr", "thumb"]
+    defaults:
+      converter_processor_version: "v1.0.2"
+      thumb_processor_version: "v1.4.1"
+
   plain_tiff:
     label: "Plain TIFF"
     extensions: [".tiff", ".tif"]
