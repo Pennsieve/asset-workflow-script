@@ -35,6 +35,7 @@ python trigger_workflows.py --asset-check -w nifti
 | `tiff` | OME-TIFF | `.ome.tiff`, `.ome.tif` |
 | `plain_tiff` | Plain TIFF | `.tiff`, `.tif` |
 | `timeseries` | Timeseries | `.edf`, `.mef`, `.eeg` |
+| `zarr` | Zipped OME-Zarr | `.zarr.zip` |
 
 ## Setup
 
@@ -118,6 +119,27 @@ python trigger_workflows.py batches/ids.txt -w nifti --stop-on-auth-error
 # Custom config file
 python trigger_workflows.py --dataset --config path/to/workflows.yaml
 ```
+
+### Per-run settings (environment variables)
+
+These change only the runs you trigger; the workflow's saved defaults stay as they are.
+
+```bash
+# More CPU/memory for the processor steps (Fargate's largest standard size)
+RUN_CPU=16384 RUN_MEMORY=122880 python trigger_workflows.py batches/big.txt -w tiff
+
+# Disk (GB) for the run's steps. Unset: the compute node plans about 3x each step's inputs
+RUN_DISK_GIB=300 python trigger_workflows.py batches/big.txt -w zarr
+
+# Settings for the converter step, as space-separated NAME=value pairs
+# (sent as processorParams, the same way the app's run setup does)
+RUN_CONVERTER_PARAMS="VOXEL_SIZE_UM=11.4" python trigger_workflows.py batches/ds692.txt -w zarr
+```
+
+Workflows saved by the newer workflow editor have named inputs and outputs instead of
+data-source/target steps. The script reads the definition once per batch and addresses
+the run either way, so the `*_SOURCE_NODE_ID` / `*_TARGET_*_NODE_ID` settings are only
+needed for older workflows.
 
 ## Adding a New Workflow Type
 

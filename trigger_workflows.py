@@ -124,46 +124,134 @@ def get_all_package_types(workflow_defs: dict, selected: list[str]) -> set[str]:
 # API helpers (unchanged)
 # ---------------------------------------------------------------------------
 
-def trigger_workflow_run(api_host: str, token: str, refresh_token: str, config: dict, package_id: str) -> dict:
-    """Trigger a single workflow run for one package."""
-    payload = {
+ZARR_TARGET_PARAMS = {
+    "ASSET_PROPERTIES_FILE": "asset-properties.json",
+    "ASSET_NAME": "preview",
+    "ASSET_TYPE": "ome-zarr",
+}
+THUMB_TARGET_PARAMS = {
+    "ASSET_PROPERTIES_FILE": "asset-properties.json",
+    "ASSET_NAME": "thumbnail",
+    "ASSET_TYPE": "thumb",
+}
+
+
+def fetch_workflow_definition(api_host: str, token: str, refresh_token: str, workflow_id: str) -> dict:
+    """Fetch a workflow definition (GET /compute/workflows/definitions/{id})."""
+    headers = {"Authorization": f"Bearer {token}"}
+    if refresh_token:
+        headers["x-refresh-token"] = refresh_token
+    resp = requests.get(f"{api_host}/compute/workflows/definitions/{workflow_id}",
+                        headers=headers, timeout=(30, 120))
+    resp.raise_for_status()
+    return resp.json()
+
+
+def resolve_definition_format(config: dict, definition: dict) -> None:
+    """Record in config how runs of this workflow must be addressed.
+
+    Old format (e.g. the OME-TIFF workflow): the data source and data targets are
+    steps in the DAG, addressed by the *_node_id settings.
+    New format (saved by the newer workflow editor, e.g. the NIfTI workflow from
+    2026-11-11): the DAG holds only processors; the data source is a named workflow
+    input and the data targets are named workflow outputs, each fed by one processor.
+    """
+    inputs = definition.get("inputs") or []
+    if not inputs:
+        config["definition_format"] = "dag-nodes"
+        return
+    if len(inputs) != 1:
+        raise ValueError(f"workflow has {len(inputs)} inputs; expected 1")
+    outputs_by_step = {}
+    for out in definition.get("outputs") or []:
+        step = (out.get("from") or {}).get("step")
+        if step:
+            outputs_by_step[step] = out["id"]
+    zarr_out = outputs_by_step.get(config["converter_processor_node_id"])
+    thumb_out = outputs_by_step.get(config["thumb_processor_node_id"])
+    if not zarr_out or not thumb_out:
+        raise ValueError("workflow outputs don't match the converter and thumbnail processor node IDs "
+                         f"(outputs by step: {outputs_by_step})")
+    config["definition_format"] = "inputs-outputs"
+    config["input_id"] = inputs[0]["id"]
+    config["zarr_output_id"] = zarr_out
+    config["thumb_output_id"] = thumb_out
+
+
+def build_run_payload(config: dict, package_id: str) -> dict:
+    """Build the POST /compute/workflows/runs body for one package."""
+    processors = [
+        {"nodeId": config["thumb_processor_node_id"], "executionTarget": "standard",
+         "version": config["thumb_processor_version"],
+         "cpu": config.get("cpu", "8192"), "memory": config.get("memory", "61440")},
+        {"nodeId": config["converter_processor_node_id"], "executionTarget": "standard",
+         "version": config["converter_processor_version"],
+         "cpu": config.get("cpu", "8192"), "memory": config.get("memory", "61440")},
+    ]
+    if config.get("definition_format") == "inputs-outputs":
+        return {
+            "workflowInstanceConfiguration": {
+                "workflowId": config["workflow_id"],
+                "computeNodeId": config["compute_node_id"],
+                # The output (data-target) steps default to Lambda, which the asset-upload
+                # image doesn't support ("the app's image has no Lambda step runtime"),
+                # so run them on standard compute as the old format does.
+                "processorConfigs": [
+                    {"nodeId": config["zarr_output_id"], "executionTarget": "standard"},
+                    {"nodeId": config["thumb_output_id"], "executionTarget": "standard"},
+                ] + processors,
+            },
+            "datasetId": config["dataset_id"],
+            "dataSources": {config["input_id"]: {"packageIds": [package_id]}},
+            "dataTargets": {
+                config["zarr_output_id"]: {"params": dict(ZARR_TARGET_PARAMS)},
+                config["thumb_output_id"]: {"params": dict(THUMB_TARGET_PARAMS)},
+            },
+        }
+    return {
         "workflowInstanceConfiguration": {
             "workflowId": config["workflow_id"],
             "computeNodeId": config["compute_node_id"],
             "processorConfigs": [
                 {"nodeId": config["target_zarr_node_id"], "executionTarget": "standard"},
                 {"nodeId": config["target_thumb_node_id"], "executionTarget": "standard"},
-                {"nodeId": config["thumb_processor_node_id"], "executionTarget": "standard",
-                 "version": config["thumb_processor_version"],
-                 "cpu": config.get("cpu", "8192"), "memory": config.get("memory", "61440")},
-                {"nodeId": config["converter_processor_node_id"], "executionTarget": "standard",
-                 "version": config["converter_processor_version"],
-                 "cpu": config.get("cpu", "8192"), "memory": config.get("memory", "61440")},
-            ],
+            ] + processors,
         },
         "datasetId": config["dataset_id"],
-        "dataSources": {
-            config["source_node_id"]: {
-                "packageIds": [package_id],
-            },
-        },
+        "dataSources": {config["source_node_id"]: {"packageIds": [package_id]}},
         "dataTargets": {
-            config["target_zarr_node_id"]: {
-                "params": {
-                    "ASSET_PROPERTIES_FILE": "asset-properties.json",
-                    "ASSET_NAME": "preview",
-                    "ASSET_TYPE": "ome-zarr",
-                },
-            },
-            config["target_thumb_node_id"]: {
-                "params": {
-                    "ASSET_PROPERTIES_FILE": "asset-properties.json",
-                    "ASSET_NAME": "thumbnail",
-                    "ASSET_TYPE": "thumb",
-                },
-            },
+            config["target_zarr_node_id"]: {"params": dict(ZARR_TARGET_PARAMS)},
+            config["target_thumb_node_id"]: {"params": dict(THUMB_TARGET_PARAMS)},
         },
     }
+
+
+def trigger_workflow_run(api_host: str, token: str, refresh_token: str, config: dict, package_id: str) -> dict:
+    """Trigger a single workflow run for one package."""
+    payload = build_run_payload(config, package_id)
+    # Optional disk (GB) for the run's batch steps on Fargate, as the app's run setup "Disk"
+    # field sends it. Unset: the compute node plans about 3x each step's inputs.
+    disk_gib = os.environ.get("RUN_DISK_GIB", "").strip()
+    if disk_gib:
+        payload["workflowInstanceConfiguration"]["diskGiB"] = int(disk_gib)
+    # Optional CPU/memory override for the processor steps (e.g. very large images):
+    # RUN_CPU=16384 RUN_MEMORY=122880 (Fargate's largest standard size).
+    run_cpu = os.environ.get("RUN_CPU", "").strip()
+    run_memory = os.environ.get("RUN_MEMORY", "").strip()
+    for pc in payload["workflowInstanceConfiguration"]["processorConfigs"]:
+        if "version" in pc:  # processor steps only
+            if run_cpu:
+                pc["cpu"] = run_cpu
+            if run_memory:
+                pc["memory"] = run_memory
+    # Optional settings for the converter step on this run only, as the app's run setup sends
+    # them (processorParams by step ID), e.g. RUN_CONVERTER_PARAMS="VOXEL_SIZE_UM=11.4".
+    # Space-separated NAME=value pairs; the workflow's own defaults stay unchanged.
+    conv_params = os.environ.get("RUN_CONVERTER_PARAMS", "").strip()
+    if conv_params:
+        pairs = dict(p.split("=", 1) for p in conv_params.split() if "=" in p)
+        if pairs:
+            payload["processorParams"] = {config["converter_processor_node_id"]: pairs}
     headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
     if refresh_token:
         headers["x-refresh-token"] = refresh_token
@@ -428,6 +516,23 @@ def run_workflow(args, workflow_config: dict, package_ids: list[str], label: str
     token = args.session_token
     succeeded = 0
     failed = 0
+
+    # How runs must be addressed depends on the workflow definition's format (see
+    # resolve_definition_format). Look it up once per batch; if that fails, nothing is triggered.
+    try:
+        definition = fetch_workflow_definition(args.api_host, token, args.refresh_token,
+                                               workflow_config["workflow_id"])
+        resolve_definition_format(workflow_config, definition)
+    except Exception as e:
+        _log(f"FAILED (could not resolve workflow definition: {e})", log_file)
+        return 0, len(package_ids)
+    if workflow_config["definition_format"] == "inputs-outputs":
+        _log(f"Definition format: inputs/outputs (input {workflow_config['input_id']}, "
+             f"outputs {workflow_config['zarr_output_id']} -> preview, "
+             f"{workflow_config['thumb_output_id']} -> thumbnail)", log_file)
+    else:
+        _log("Definition format: DAG data-source/data-target nodes", log_file)
+    _log("", log_file)
 
     for i, pkg_id in enumerate(package_ids, 1):
         try:
